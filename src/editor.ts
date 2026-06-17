@@ -1,6 +1,7 @@
 import { MemoryFileSystem } from '@playcanvas/splat-transform';
 import { Color, Mat4, path, Texture, Vec3, Vec4 } from 'playcanvas';
 
+import { sigmoid, invSigmoid } from './color-grade';
 import { EditHistory } from './edit-history';
 import { SelectAllOp, SelectNoneOp, SelectInvertOp, SelectOp, HideSelectionOp, UnhideAllOp, DeleteSelectionOp, ResetOp, MultiOp, AddSplatOp } from './edit-ops';
 import { Element, ElementType } from './element';
@@ -516,6 +517,190 @@ const registerEditorEvents = (events: Events, editHistory: EditHistory, scene: S
             }
 
             events.fire('edit.add', new SelectOp(splat, op, mask));
+        }
+    });
+
+    events.function('select.floaterFill', async (op: 'add'|'remove'|'set', point: { x: number, y: number }, threshold = 0.2, searchRadiusFrac = 0.01, maxOpacity = 0.5) => {
+        // ── Floater Selection Parameters ──────────────────────────────────────
+        const PREFILTER_CHUNK = 200_000; // Gaussians processed per yield during pre-filter
+        const BFS_CHUNK       = 500;     // BFS nodes dequeued per yield (small = smooth progress)
+        // threshold, searchRadiusFrac, maxOpacity come from the UI toolbar
+        // ─────────────────────────────────────────────────────────────────────
+
+        const splats = selectedSplats();
+        const targetSize = scene.targetSize;
+        if (!splats.length || !targetSize || !point) return;
+
+        const { width, height } = targetSize;
+        if (!width || !height) return;
+
+        const nx = Math.max(0, Math.min(1, point.x));
+        const ny = Math.max(0, Math.min(1, point.y));
+
+        const progress = (v: number) => events.fire('select.floaterFill.progress', Math.min(1, Math.max(0, v)));
+        const yield_ = () => new Promise<void>(r => setTimeout(r, 0));
+
+        for (const splat of splats) {
+            scene.camera.pickPrep(splat, 'set');
+            const pickBuffer = await scene.camera.pickRect(nx, ny, 1 / width, 1 / height);
+            const seedId = pickBuffer?.[0];
+            if (seedId === undefined || seedId === 0xffffffff) continue;
+
+            const rawOpacity = splat.splatData.getProp('opacity') as Float32Array;
+            const posX = splat.splatData.getProp('x') as Float32Array;
+            const posY = splat.splatData.getProp('y') as Float32Array;
+            const posZ = splat.splatData.getProp('z') as Float32Array;
+            if (!rawOpacity || !posX || !posY || !posZ || seedId >= rawOpacity.length) continue;
+
+            const seedOpacity = sigmoid(rawOpacity[seedId]);
+            if (seedOpacity >= maxOpacity) continue;
+
+            const numSplats = splat.splatData.numSplats;
+            const seedX = posX[seedId], seedY = posY[seedId], seedZ = posZ[seedId];
+
+            const loRaw = invSigmoid(Math.max(0, seedOpacity - threshold));
+            const hiRaw = invSigmoid(Math.min(maxOpacity, seedOpacity + threshold));
+
+            // ── Pass 1: count opacity candidates + compute their extent (0 → 4%) ──
+            // Extent of all opacity-matching Gaussians gives the reference scale for
+            // the search radius. Combined in one pass to avoid an extra array scan.
+            let candidateCount = 0;
+            let cMinX = Infinity, cMinY = Infinity, cMinZ = Infinity;
+            let cMaxX = -Infinity, cMaxY = -Infinity, cMaxZ = -Infinity;
+            for (let i = 0; i < numSplats; i += PREFILTER_CHUNK) {
+                const end = Math.min(i + PREFILTER_CHUNK, numSplats);
+                for (let j = i; j < end; j++) {
+                    if (rawOpacity[j] > loRaw && rawOpacity[j] < hiRaw) {
+                        candidateCount++;
+                        if (posX[j] < cMinX) cMinX = posX[j];
+                        if (posX[j] > cMaxX) cMaxX = posX[j];
+                        if (posY[j] < cMinY) cMinY = posY[j];
+                        if (posY[j] > cMaxY) cMaxY = posY[j];
+                        if (posZ[j] < cMinZ) cMinZ = posZ[j];
+                        if (posZ[j] > cMaxZ) cMaxZ = posZ[j];
+                    }
+                }
+                progress(end / numSplats * 0.04);
+                await yield_();
+            }
+            if (candidateCount === 0) continue;
+
+            const extent = Math.max(cMaxX - cMinX, cMaxY - cMinY, cMaxZ - cMinZ, 1e-6);
+            const searchHalf = extent * searchRadiusFrac; // half-side of the cube (side = range * 2)
+
+            // ── Pass 2: collect LOCAL candidates (opacity + distance) (4 → 8%) ──
+            // By filtering distance here, the grid and BFS operate on a tiny local
+            // set — each BFS step checks only a handful of nodes instead of millions.
+            const localCandidates: number[] = [];
+            for (let i = 0; i < numSplats; i += PREFILTER_CHUNK) {
+                const end = Math.min(i + PREFILTER_CHUNK, numSplats);
+                for (let j = i; j < end; j++) {
+                    if (rawOpacity[j] <= loRaw || rawOpacity[j] >= hiRaw) continue;
+                    if (Math.abs(posX[j] - seedX) <= searchHalf &&
+                        Math.abs(posY[j] - seedY) <= searchHalf &&
+                        Math.abs(posZ[j] - seedZ) <= searchHalf) localCandidates.push(j);
+                }
+                progress(0.04 + end / numSplats * 0.04);
+                await yield_();
+            }
+
+            const localCount = localCandidates.length;
+            if (localCount === 0) continue;
+
+            // ── Build local CSR grid from localCandidates only (8 → 10%) ────────
+            let minX = Infinity, minY = Infinity, minZ = Infinity;
+            let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+            for (const i of localCandidates) {
+                if (posX[i] < minX) minX = posX[i];
+                if (posX[i] > maxX) maxX = posX[i];
+                if (posY[i] < minY) minY = posY[i];
+                if (posY[i] > maxY) maxY = posY[i];
+                if (posZ[i] < minZ) minZ = posZ[i];
+                if (posZ[i] > maxZ) maxZ = posZ[i];
+            }
+
+            const lcExtent  = Math.max(maxX - minX, maxY - minY, maxZ - minZ, 1e-6);
+            const cellSize  = lcExtent / Math.cbrt(localCount) * 2;
+            const invCell   = 1 / cellSize;
+            const gcX = Math.ceil((maxX - minX) * invCell) + 2;
+            const gcY = Math.ceil((maxY - minY) * invCell) + 2;
+            const gcZ = Math.ceil((maxZ - minZ) * invCell) + 2;
+            const numCells  = gcX * gcY * gcZ;
+
+            const cellCount = new Int32Array(numCells);
+            const cellKeys  = new Int32Array(localCount);
+            for (let c = 0; c < localCount; c++) {
+                const i  = localCandidates[c];
+                const cx = Math.max(0, Math.min(gcX - 1, Math.floor((posX[i] - minX) * invCell)));
+                const cy = Math.max(0, Math.min(gcY - 1, Math.floor((posY[i] - minY) * invCell)));
+                const cz = Math.max(0, Math.min(gcZ - 1, Math.floor((posZ[i] - minZ) * invCell)));
+                const key = cx + cy * gcX + cz * gcX * gcY;
+                cellKeys[c] = key;
+                cellCount[key]++;
+            }
+
+            const cellStart = new Int32Array(numCells + 1);
+            for (let c = 0; c < numCells; c++) cellStart[c + 1] = cellStart[c] + cellCount[c];
+
+            const sortedLocal = new Int32Array(localCount);
+            const fillPos = new Int32Array(numCells);
+            for (let c = 0; c < localCount; c++) {
+                const key = cellKeys[c];
+                sortedLocal[cellStart[key] + fillPos[key]++] = localCandidates[c];
+            }
+
+            progress(0.10);
+            await yield_();
+
+            // ── BFS: connected component from seed (10 → 100%) ──────────────────
+            // Grid contains only localCandidates so each step is fast.
+            // Yield every BFS_CHUNK dequeues to keep the progress bar moving.
+            const visited   = new Uint8Array(numSplats);
+            const splatMask = new Uint8Array(numSplats);
+            const bfsQueue: number[] = [seedId];
+            visited[seedId] = 1;
+            let head = 0;
+
+            while (head < bfsQueue.length) {
+                const chunkEnd = Math.min(head + BFS_CHUNK, bfsQueue.length);
+                while (head < chunkEnd) {
+                    const curr = bfsQueue[head++];
+                    splatMask[curr] = 255;
+
+                    const cx = Math.max(0, Math.min(gcX - 1, Math.floor((posX[curr] - minX) * invCell)));
+                    const cy = Math.max(0, Math.min(gcY - 1, Math.floor((posY[curr] - minY) * invCell)));
+                    const cz = Math.max(0, Math.min(gcZ - 1, Math.floor((posZ[curr] - minZ) * invCell)));
+
+                    for (let dx = -1; dx <= 1; dx++) {
+                        const ncx = cx + dx;
+                        if (ncx < 0 || ncx >= gcX) continue;
+                        for (let dy = -1; dy <= 1; dy++) {
+                            const ncy = cy + dy;
+                            if (ncy < 0 || ncy >= gcY) continue;
+                            for (let dz = -1; dz <= 1; dz++) {
+                                const ncz = cz + dz;
+                                if (ncz < 0 || ncz >= gcZ) continue;
+                                const key = ncx + ncy * gcX + ncz * gcX * gcY;
+                                const s = cellStart[key], e = cellStart[key + 1];
+                                for (let m = s; m < e; m++) {
+                                    const ni = sortedLocal[m];
+                                    if (!visited[ni]) {
+                                        visited[ni] = 1;
+                                        bfsQueue.push(ni);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                // head / localCount: monotonically grows from 0 → 1 as BFS visits the cluster
+                progress(0.10 + Math.min(head / localCount, 1) * 0.90);
+                await yield_();
+            }
+
+            progress(0.97);
+            events.fire('edit.add', new SelectOp(splat, op, splatMask));
+            progress(1.0);
         }
     });
 
